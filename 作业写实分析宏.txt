@@ -1,0 +1,745 @@
+Public debugMode As Boolean
+Public newWorkbook As Workbook '用于存储新工作簿
+
+Sub 处理作业写实表()
+    Dim wsSource As Worksheet, wsDest As Worksheet
+    Dim i As Long, destRow As Long, areaIndex As Long, deviceIndex As Long, rowOffset As Long
+    Dim projectNo As String, model As String, partNo As String
+    Dim nodeNum As Variant, startTime As Date, endTime As Date
+    Dim duration As Double
+    Dim tableName As String
+    Dim nodeDurations As Object
+    Dim hasData As Boolean
+    Dim devices() As String
+    Dim deviceHasData As Boolean
+    Dim firstEntry As Boolean
+    Dim areaHasData As Boolean
+    Dim maxRows As Long, areaCount As Long, areasPerRow As Long
+    Dim colIndex As Long, nodeKey As Variant
+    Dim headers As Object
+    Dim sortedNodes() As Long, nodeCount As Long
+    Dim existingNodes As Object
+    Dim partKey As String
+    Dim partData As Object
+    Dim temp As Long, j As Long, k As Long
+    Dim actualNodes() As Long, actualNodeCount As Long
+    Dim colOffset As Long
+    Dim keyword As Variant
+    Dim nodeCol As Long, startCol As Long, endCol As Long ' 节点列、开始时间列、结束时间列
+    Dim savePath As Variant ' 用于保存文件路径
+    
+    ' 设置为True启用调试模式，在立即窗口(Ctrl+G)查看输出
+    debugMode = True ' 保持调试模式开启以便排查问题
+    
+    ' 创建新的Excel工作簿
+    Set newWorkbook = Workbooks.Add
+    
+    ' 设备工作表名称
+    devices = Split("A-1#4.5曲拐,A-2#4.5曲拐,A-5米曲拐,A-5.5米曲拐,A-6.3米曲拐,B-5.5米立车,B-5米立车,C-1#200镗(单件),C-2#200镗(单件),C-龙门铣,C-150镗(单件),D-1#200镗(整轴),D-150镗(整轴),E-曲轴车", ",")
+    
+    ' 初始化字典
+    Set nodeDurations = CreateObject("Scripting.Dictionary")
+    Set headers = CreateObject("Scripting.Dictionary")
+    Set existingNodes = CreateObject("Scripting.Dictionary")
+    Set partData = CreateObject("Scripting.Dictionary")
+   
+    ' 第一次遍历：收集所有可能的节点编号
+    For deviceIndex = LBound(devices) To UBound(devices)
+        On Error Resume Next
+        Set wsSource = ThisWorkbook.Worksheets(devices(deviceIndex))
+        On Error GoTo 0
+        
+        If Not wsSource Is Nothing Then
+            maxRows = wsSource.UsedRange.Rows.Count
+            ' 计算纵向区域数量 (每个区域16行: 2-17, 18-33, 34-49...)
+            areaCount = WorksheetFunction.RoundUp((maxRows - 1) / 16, 0) * 3
+            
+            If debugMode Then
+                Debug.Print "设备: " & devices(deviceIndex) & ", 最大行: " & maxRows & ", 区域总数: " & areaCount
+            End If
+            
+            If areaCount > 0 Then
+                For areaIndex = 1 To areaCount
+                    ' 计算当前区域是横向第几个 (1-3)
+                    Dim horizontalIndex As Long
+                    horizontalIndex = ((areaIndex - 1) Mod 3) + 1
+                    
+                    ' 计算当前区域是纵向第几组 (1,2,3...)
+                    Dim verticalGroup As Long
+                    verticalGroup = (areaIndex - 1) \ 3 + 1
+                    
+                    ' 计算行偏移 (每组16行: 2-17, 18-33, 34-49...)
+                    rowOffset = (verticalGroup - 1) * 16 + 2
+                    
+                    ' 根据横向索引设置列范围和列索引
+                    Select Case horizontalIndex
+                        Case 1 ' 第一个区域: A2:H17
+                            colOffset = 1 ' A列
+                            nodeCol = 3 ' C列
+                            startCol = 4 ' D列
+                            endCol = 5 ' E列
+                        Case 2 ' 第二个区域: I2:O17
+                            colOffset = 9 ' I列
+                            nodeCol = 2 ' J列 (区域内的第2列)
+                            startCol = 3 ' K列 (区域内的第3列)
+                            endCol = 4 ' L列 (区域内的第4列)
+                        Case 3 ' 第三个区域: P2:V17
+                            colOffset = 16 ' P列
+                            nodeCol = 2 ' Q列 (区域内的第2列)
+                            startCol = 3 ' R列 (区域内的第3列)
+                            endCol = 4 ' S列 (区域内的第4列)
+                    End Select
+                    
+                    On Error Resume Next
+                    Dim tempRange As Range
+                    ' 设置区域范围 (16行数据)
+                    Set tempRange = wsSource.Range(wsSource.Cells(rowOffset, colOffset), _
+                                                  wsSource.Cells(rowOffset + 15, colOffset + 7))
+                    On Error GoTo 0
+                    
+                    If Not tempRange Is Nothing Then
+                        If debugMode Then
+                            Debug.Print "  区域: " & areaIndex & ", 横向: " & horizontalIndex & ", 纵向组: " & verticalGroup & _
+                                       ", 范围: " & tempRange.Address & ", 节点列: " & nodeCol
+                        End If
+                        
+                        ' 收集节点编号
+                        For i = 1 To tempRange.Rows.Count
+                            If IsNumeric(tempRange.Cells(i, nodeCol).Value) And tempRange.Cells(i, nodeCol).Value > 0 Then
+                                headers(CLng(tempRange.Cells(i, nodeCol).Value)) = True
+                                
+                                If debugMode Then
+                                    Debug.Print "    发现节点: " & tempRange.Cells(i, nodeCol).Value & _
+                                               " 在单元格: " & tempRange.Cells(i, nodeCol).Address
+                                End If
+                            End If
+                        Next i
+                    Else
+                        If debugMode Then
+                            Debug.Print "  区域: " & areaIndex & " 范围无效"
+                        End If
+                    End If
+                Next areaIndex
+            End If
+        Else
+            If debugMode Then
+                Debug.Print "设备工作表不存在: " & devices(deviceIndex)
+            End If
+        End If
+        Set wsSource = Nothing
+    Next deviceIndex
+    
+    ' 获取节点编号并排序
+    nodeCount = headers.Count
+    If nodeCount > 0 Then
+        ReDim sortedNodes(1 To nodeCount)
+        Dim headersKeys As Variant
+        headersKeys = headers.Keys
+        For i = 0 To headers.Count - 1
+            sortedNodes(i + 1) = headersKeys(i)
+        Next i
+        
+        ' 冒泡排序
+        For i = 1 To nodeCount - 1
+            For j = i + 1 To nodeCount
+                If sortedNodes(i) > sortedNodes(j) Then
+                    temp = sortedNodes(i)
+                    sortedNodes(i) = sortedNodes(j)
+                    sortedNodes(j) = temp
+                End If
+            Next j
+        Next i
+    End If
+    
+    ' 第二次遍历：处理数据
+    For deviceIndex = LBound(devices) To UBound(devices)
+        deviceHasData = False
+        
+        On Error Resume Next
+        Set wsSource = ThisWorkbook.Worksheets(devices(deviceIndex))
+        On Error GoTo 0
+        
+        If wsSource Is Nothing Then
+            GoTo NextDevice
+        End If
+        
+        tableName = wsSource.Name
+        
+        maxRows = wsSource.UsedRange.Rows.Count
+        areaCount = 0
+        areasPerRow = 3
+        
+        ' 计算总区域数
+        areaCount = WorksheetFunction.RoundUp((maxRows - 1) / 16, 0) * areasPerRow
+        
+        If areaCount = 0 Then
+            GoTo NextDevice
+        End If
+        
+        Dim deviceAreas() As Range
+        ReDim deviceAreas(1 To areaCount)
+        
+        ' 初始化所有区域范围
+        For i = 1 To areaCount
+            Dim hIndex As Long, vGroup As Long
+            hIndex = ((i - 1) Mod 3) + 1
+            vGroup = (i - 1) \ 3 + 1
+            rowOffset = (vGroup - 1) * 16 + 2
+            
+            Select Case hIndex
+                Case 1 ' A2:H17 及其纵向延伸
+                    colOffset = 1
+                    Set deviceAreas(i) = wsSource.Range(wsSource.Cells(rowOffset, colOffset), _
+                                                      wsSource.Cells(rowOffset + 15, colOffset + 7))
+                Case 2 ' I2:O17 及其纵向延伸
+                    colOffset = 9
+                    Set deviceAreas(i) = wsSource.Range(wsSource.Cells(rowOffset, colOffset), _
+                                                      wsSource.Cells(rowOffset + 15, colOffset + 6))
+                Case 3 ' P2:V17 及其纵向延伸
+                    colOffset = 16
+                    Set deviceAreas(i) = wsSource.Range(wsSource.Cells(rowOffset, colOffset), _
+                                                      wsSource.Cells(rowOffset + 15, colOffset + 6))
+            End Select
+        Next i
+        
+        ' 处理每个区域的数据
+        For areaIndex = 1 To areaCount
+            areaHasData = False
+            
+            On Error Resume Next
+            If deviceAreas(areaIndex) Is Nothing Then
+                GoTo NextArea
+            End If
+            On Error GoTo 0
+            
+            ' 确定当前区域的列索引
+            Dim horizontalIdx As Long
+            horizontalIdx = ((areaIndex - 1) Mod 3) + 1
+            
+            Select Case horizontalIdx
+                Case 1 ' 第一个区域: A2:H17
+                    nodeCol = 3 ' C列
+                    startCol = 4 ' D列
+                    endCol = 5 ' E列
+                Case 2 ' 第二个区域: I2:O17
+                    nodeCol = 2 ' J列
+                    startCol = 3 ' K列
+                    endCol = 4 ' L列
+                Case 3 ' 第三个区域: P2:V17
+                    nodeCol = 2 ' Q列
+                    startCol = 3 ' R列
+                    endCol = 4 ' S列
+            End Select
+            
+            With deviceAreas(areaIndex)
+                projectNo = ""
+                model = ""
+                partNo = ""
+                hasData = False
+                Set nodeDurations = CreateObject("Scripting.Dictionary")
+                
+                ' 改进的信息识别逻辑 - 增加对更多格式的支持
+                For i = 1 To 15 ' 只检查前15行
+                    Dim cellValue As String
+                    cellValue = Trim(.Cells(i, 1).Value)
+                    If cellValue = "" Then GoTo NextRow ' 跳过空行
+                    
+                    ' 检查是否是标签行（包含特定关键词）
+                    Dim isLabelRow As Boolean
+                    isLabelRow = False
+                    Dim labelKeywords() As Variant
+                    labelKeywords = Array("项目", "型号", "件号", "工件", "零件", "设备", "节点", "开始", "结束", "时间", "序号", "编号")
+                    
+                    For Each keyword In labelKeywords
+                        If InStr(cellValue, keyword) > 0 Then
+                            isLabelRow = True
+                            Exit For
+                        End If
+                    Next keyword
+                    
+                    ' 如果不是标签行，则可能是数据行
+                    If Not isLabelRow Then
+                        ' 检查右侧单元格是否有标签
+                        Dim rightCellValue As String
+                        rightCellValue = Trim(.Cells(i, 2).Value)
+                        
+                        Dim isRightLabel As Boolean
+                        isRightLabel = False
+                        For Each keyword In labelKeywords
+                            If InStr(rightCellValue, keyword) > 0 Then
+                                isRightLabel = True
+                                Exit For
+                            End If
+                        Next keyword
+                        
+                        If isRightLabel Then
+                            ' 当前单元格是数据，右侧是标签
+                            If InStr(rightCellValue, "项目") > 0 Or InStr(rightCellValue, "工号") > 0 Then
+                                projectNo = CleanText(cellValue)
+                            ElseIf InStr(rightCellValue, "型号") > 0 Then
+                                model = CleanText(cellValue)
+                            ElseIf InStr(rightCellValue, "件号") > 0 Or InStr(rightCellValue, "零件") > 0 Then
+                                partNo = CleanText(cellValue)
+                            End If
+                        Else
+                            ' 检查上方单元格是否有标签
+                            If i > 1 Then
+                                Dim leftCellValue As String
+                                leftCellValue = Trim(.Cells(i - 1, 1).Value)
+                                
+                                Dim isLeftLabel As Boolean
+                                isLeftLabel = False
+                                For Each keyword In labelKeywords
+                                    If InStr(leftCellValue, keyword) > 0 Then
+                                        isLeftLabel = True
+                                        Exit For
+                                    End If
+                                Next keyword
+                                
+                                If isLeftLabel Then
+                                    ' 上方单元格是标签，当前单元格是数据
+                                    If InStr(leftCellValue, "项目") > 0 Or InStr(leftCellValue, "工号") > 0 Then
+                                        projectNo = CleanText(cellValue)
+                                    ElseIf InStr(leftCellValue, "型号") > 0 Then
+                                        model = CleanText(cellValue)
+                                    ElseIf InStr(leftCellValue, "件号") > 0 Or InStr(leftCellValue, "零件") > 0 Then
+                                        partNo = CleanText(cellValue)
+                                    End If
+                                End If
+                            End If
+                        End If
+                    End If
+                    
+                    If projectNo <> "" And model <> "" And partNo <> "" Then
+                        Exit For
+                    End If
+NextRow:
+                Next i
+                
+                ' 如果还有缺失的信息，尝试更宽松的识别
+                If projectNo = "" Or model = "" Or partNo = "" Then
+                    Dim infoValues As Collection
+                    Set infoValues = New Collection
+                    
+                    For i = 1 To 15
+                        cellValue = CleanText(Trim(.Cells(i, 1).Value))
+                        If cellValue <> "" And Not IsNumeric(cellValue) And Len(cellValue) < 50 Then
+                            ' 排除明显的标签行
+                            Dim exclude As Boolean
+                            exclude = False
+                            For Each keyword In labelKeywords
+                                If InStr(cellValue, keyword) > 0 Then
+                                    exclude = True
+                                    Exit For
+                                End If
+                            Next keyword
+                            
+                            If Not exclude Then
+                                On Error Resume Next
+                                infoValues.Add cellValue, cellValue
+                                On Error GoTo 0
+                            End If
+                        End If
+                    Next i
+                    
+                    ' 分配识别到的信息
+                    If infoValues.Count >= 1 And projectNo = "" Then
+                        projectNo = infoValues(1)
+                    End If
+                    If infoValues.Count >= 2 And model = "" Then
+                        model = infoValues(2)
+                    End If
+                    If infoValues.Count >= 3 And partNo = "" Then
+                        partNo = infoValues(3)
+                    End If
+                End If
+                
+                ' 处理节点数据
+                For i = 1 To .Rows.Count
+                    If IsNumeric(.Cells(i, nodeCol).Value) And .Cells(i, nodeCol).Value > 0 Then
+                        nodeNum = CLng(.Cells(i, nodeCol).Value)
+                        
+                        On Error Resume Next
+                        startTime = .Cells(i, startCol).Value
+                        endTime = .Cells(i, endCol).Value
+                        On Error GoTo 0
+                        
+                        If IsDate(startTime) And IsDate(endTime) Then
+                            duration = DateDiff("n", startTime, endTime)
+                            If duration < 0 Then duration = duration + 1440 ' 跨天处理
+                            
+                            If nodeDurations.Exists(nodeNum) Then
+                                nodeDurations(nodeNum) = nodeDurations(nodeNum) + duration
+                            Else
+                                nodeDurations.Add nodeNum, duration
+                            End If
+                            
+                            existingNodes(nodeNum) = True
+                            hasData = True
+                            deviceHasData = True
+                            areaHasData = True
+                            
+                            ' 调试信息 - 增加设备分类信息
+                            If debugMode Then
+                                Debug.Print "设备: " & tableName & _
+                                            ", 分类: " & GetDeviceCategory(tableName) & _
+                                            ", 区域: " & areaIndex & _
+                                            ", 节点: " & nodeNum & _
+                                            ", 时长: " & duration & "分钟"
+                            End If
+                        End If
+                    End If
+                Next i
+                
+                If Not hasData Then
+                    GoTo NextArea
+                End If
+                
+                partKey = tableName & "|" & projectNo & "|" & model & "|" & partNo
+                
+                If partData.Exists(partKey) Then
+                    Dim existingDurations As Object
+                    Set existingDurations = partData(partKey)
+                    
+                    Dim nodeDurationsKeys As Variant
+                    nodeDurationsKeys = nodeDurations.Keys
+                    For j = 0 To nodeDurations.Count - 1
+                        nodeKey = nodeDurationsKeys(j)
+                        If existingDurations.Exists(nodeKey) Then
+                            existingDurations(nodeKey) = existingDurations(nodeKey) + nodeDurations(nodeKey)
+                        Else
+                            existingDurations.Add nodeKey, nodeDurations(nodeKey)
+                        End If
+                    Next j
+                Else
+                    Dim newDurations As Object
+                    Set newDurations = CreateObject("Scripting.Dictionary")
+                    nodeDurationsKeys = nodeDurations.Keys
+                    For j = 0 To nodeDurations.Count - 1
+                        nodeKey = nodeDurationsKeys(j)
+                        newDurations.Add nodeKey, nodeDurations(nodeKey)
+                    Next j
+                    partData.Add partKey, newDurations
+                End If
+                
+            End With
+NextArea:
+        Next areaIndex
+        
+NextDevice:
+        Set wsSource = Nothing
+    Next deviceIndex
+    
+    ' 创建实际有数据的节点列表
+    Dim existingNodesNew As Object
+    Set existingNodesNew = CreateObject("Scripting.Dictionary")
+    
+    Dim partDataKeys As Variant
+    partDataKeys = partData.Keys
+    For i = 0 To partData.Count - 1
+        partKey = partDataKeys(i)
+        Dim durationsTemp As Object
+        Set durationsTemp = partData(partKey)
+        Dim durationsKeys As Variant
+        durationsKeys = durationsTemp.Keys
+        For j = 0 To durationsTemp.Count - 1
+            nodeKey = durationsKeys(j)
+            If IsNumeric(nodeKey) Then
+                existingNodesNew(CLng(nodeKey)) = True
+            End If
+        Next j
+    Next i
+    
+    actualNodeCount = existingNodesNew.Count
+    If actualNodeCount > 0 Then
+        ' 修正数组声明方式，确保与过程参数类型匹配
+        Dim nodeArray() As Long
+        ReDim nodeArray(1 To actualNodeCount)
+        i = 1
+        Dim existingNodesKeys As Variant
+        existingNodesKeys = existingNodesNew.Keys
+        For j = 0 To existingNodesNew.Count - 1
+            nodeArray(i) = existingNodesKeys(j)
+            i = i + 1
+        Next j
+        
+        ' 冒泡排序
+        For i = 1 To actualNodeCount - 1
+            For j = i + 1 To actualNodeCount
+                If nodeArray(i) > nodeArray(j) Then
+                    temp = nodeArray(i)
+                    nodeArray(i) = nodeArray(j)
+                    nodeArray(j) = temp
+                End If
+            Next j
+        Next i
+        
+        ' 将排序后的数组赋值给actualNodes
+        actualNodes = nodeArray
+    End If
+    
+    ' 定义分类 - 明确设备分类映射关系
+    Dim categories As Variant
+    ReDim categories(0 To 4, 0 To 1) ' 明确声明二维数组维度
+    
+    ' 正确赋值分类数据 - 确保设备名称与实际工作表名称完全匹配
+    categories(0, 0) = "曲拐立车"
+    categories(0, 1) = "A-1#4.5曲拐,A-2#4.5曲拐,A-5米曲拐,A-5.5米曲拐,A-6.3米曲拐"
+    categories(1, 0) = "立车"
+    categories(1, 1) = "B-5.5米立车,B-5米立车"
+    categories(2, 0) = "镗床（单件）"
+    categories(2, 1) = "C-1#200镗(单件),C-2#200镗(单件),C-龙门铣,C-150镗(单件)"
+    categories(3, 0) = "镗床（整轴）"
+    categories(3, 1) = "D-1#200镗(整轴),D-150镗(整轴),E-曲轴车"
+    categories(4, 0) = "汇总表"
+    categories(4, 1) = Join(devices, ",") ' 所有设备
+    
+    ' 为每个分类生成表格
+    Dim catIndex As Long
+    For catIndex = 0 To UBound(categories, 1)
+        ' 传递数组的副本而不是原数组，避免ByRef参数类型问题
+        Dim tempNodes() As Long
+        If actualNodeCount > 0 Then
+            ReDim tempNodes(1 To actualNodeCount)
+            tempNodes = actualNodes
+        Else
+            ReDim tempNodes(0)
+        End If
+        
+        GenerateCategorySheet CStr(categories(catIndex, 0)), CStr(categories(catIndex, 1)), _
+                             partData, tempNodes, actualNodeCount
+    Next catIndex
+    
+    ' 修复：只删除初始默认工作表，保留我们创建的分类表
+    Dim defaultSheetsToKeep As Long
+    defaultSheetsToKeep = 1 ' 保留1个默认工作表
+    
+    Application.DisplayAlerts = False ' 关闭删除提示
+    ' 只删除多余的默认工作表，不删除我们创建的分类表
+    Do While newWorkbook.Worksheets.Count > (UBound(categories, 1) + 1 + defaultSheetsToKeep)
+        newWorkbook.Worksheets(newWorkbook.Worksheets.Count).Delete
+    Loop
+    Application.DisplayAlerts = True ' 恢复提示
+    
+    ' 新增：保存新工作簿
+    savePath = Application.GetSaveAsFilename( _
+        InitialFileName:="作业写实表汇总_" & Format(Date, "yyyyMMdd") & ".xlsx", _
+        FileFilter:="Excel 工作簿 (*.xlsx), *.xlsx", _
+        Title:="保存汇总表")
+    
+    If savePath <> False Then
+        newWorkbook.SaveAs Filename:=savePath, FileFormat:=xlOpenXMLWorkbook
+        MsgBox "所有设备数据处理完成！汇总表已保存至：" & vbCrLf & savePath & vbCrLf & _
+               "共发现 " & partData.Count & " 个工件数据" & vbCrLf & _
+               "共发现 " & actualNodeCount & " 个有数据的节点", vbInformation
+    Else
+        MsgBox "保存已取消。汇总表未保存。" & vbCrLf & _
+               "共发现 " & partData.Count & " 个工件数据" & vbCrLf & _
+               "共发现 " & actualNodeCount & " 个有数据的节点", vbExclamation
+    End If
+    
+    ' 释放对象
+    Set newWorkbook = Nothing
+End Sub
+
+' 生成分类汇总表的函数 - 优化数据写入逻辑
+Sub GenerateCategorySheet(catName As String, catDevices As String, partData As Object, actualNodes() As Long, actualNodeCount As Long)
+    Dim wsDest As Worksheet
+    Dim destRow As Long, i As Long, j As Long, colIndex As Long
+    Dim currentDevice As String, tableName As String
+    Dim projectNo As String, model As String, partNo As String
+    Dim partKey As String, parts() As String
+    Dim currentDurations As Object
+    Dim totalMinutes As Double
+    Dim allPartKeys As Variant
+    Dim catDevicesArr() As String
+    
+    ' 将分类设备转换为数组
+    catDevicesArr = Split(catDevices, ",")
+    
+    ' 新增：在新工作簿中设置目标工作表
+    On Error Resume Next
+    Set wsDest = newWorkbook.Worksheets(catName)
+    On Error GoTo 0
+    
+    If wsDest Is Nothing Then
+        Set wsDest = newWorkbook.Worksheets.Add(After:=newWorkbook.Worksheets(newWorkbook.Worksheets.Count))
+        wsDest.Name = catName
+    Else
+        wsDest.Cells.Clear ' 清除现有内容
+    End If
+    
+    ' 写入数据到目标表
+    destRow = 1
+    currentDevice = ""
+    
+    allPartKeys = partData.Keys
+    
+    ' 先记录所有符合条件的数据，确保不遗漏
+    Dim filteredParts As Collection
+    Set filteredParts = New Collection
+    
+    For i = 0 To UBound(allPartKeys)
+        partKey = allPartKeys(i)
+        parts = Split(partKey, "|")
+        tableName = parts(0)
+        
+        ' 检查当前设备是否属于该分类 - 使用改进的检查函数
+        If IsDeviceInCategory(tableName, catDevicesArr) Then
+            filteredParts.Add partKey
+        End If
+    Next i
+    
+    ' 调试信息：显示当前分类包含的数据量
+    If debugMode Then
+        Debug.Print "分类 '" & catName & "' 包含 " & filteredParts.Count & " 条数据"
+    End If
+    
+    ' 写入筛选后的数据
+    For i = 1 To filteredParts.Count
+        partKey = filteredParts(i)
+        parts = Split(partKey, "|")
+        tableName = parts(0)
+        projectNo = parts(1)
+        model = parts(2)
+        partNo = parts(3)
+        
+        Set currentDurations = partData(partKey)
+        
+        If currentDevice <> tableName Then
+            currentDevice = tableName
+            
+            destRow = destRow + 1
+            With wsDest
+                .Range("A" & destRow & ":" & Chr(64 + 4 + actualNodeCount + 2) & destRow).Merge
+                .Range("A" & destRow).Value = tableName & " 数据"
+                .Range("A" & destRow).Font.Bold = True
+                .Range("A" & destRow).HorizontalAlignment = xlCenter
+                .Range("A" & destRow).Interior.Color = RGB(220, 220, 220)
+                .Range("A" & destRow).Borders.LineStyle = xlContinuous
+                
+                destRow = destRow + 1
+                .Range("A" & destRow).Value = "设备"
+                .Range("B" & destRow).Value = "项目号"
+                .Range("C" & destRow).Value = "型号"
+                .Range("D" & destRow).Value = "件号"
+                
+                colIndex = 5
+                For j = 1 To actualNodeCount
+                    .Cells(destRow, colIndex).Value = actualNodes(j)
+                    colIndex = colIndex + 1
+                Next j
+                
+                .Cells(destRow, colIndex).Value = "合计(分钟）"
+                .Cells(destRow, colIndex + 1).Value = "合计（小时:分钟）"
+                
+                With .Range("A" & destRow & ":" & Chr(64 + colIndex + 1) & destRow)
+                    .Font.Bold = True
+                    .HorizontalAlignment = xlCenter
+                    .Interior.Color = RGB(200, 200, 200)
+                    .Borders.LineStyle = xlContinuous
+                End With
+            End With
+            
+            destRow = destRow + 1
+        End If
+        
+        wsDest.Cells(destRow, "A").Value = tableName
+        wsDest.Cells(destRow, "B").Value = projectNo
+        wsDest.Cells(destRow, "C").Value = model
+        wsDest.Cells(destRow, "D").Value = partNo
+        
+        colIndex = 5
+        For j = 1 To actualNodeCount
+            wsDest.Cells(destRow, colIndex).Value = IIf(currentDurations.Exists(actualNodes(j)), currentDurations(actualNodes(j)), 0)
+            colIndex = colIndex + 1
+        Next j
+        
+        totalMinutes = Application.Sum(wsDest.Range("E" & destRow & ":" & Chr(64 + colIndex - 1) & destRow))
+        wsDest.Cells(destRow, colIndex).Value = totalMinutes
+        
+        ' 将分钟转换为小时:分钟格式
+        wsDest.Cells(destRow, colIndex + 1).Value = Format(TimeSerial(0, totalMinutes, 0), "hh:mm")
+        
+        With wsDest.Range("A" & destRow & ":" & Chr(64 + colIndex + 1) & destRow).Borders
+            .LineStyle = xlContinuous
+            .Weight = xlThin
+        End With
+        
+        destRow = destRow + 1
+    Next i
+    
+    ' 如果分类没有数据，显示提示信息
+    If filteredParts.Count = 0 Then
+        wsDest.Range("A1").Value = "分类 '" & catName & "' 没有找到数据"
+        wsDest.Range("A1").Font.Italic = True
+    End If
+    
+    wsDest.Columns.AutoFit
+    
+    If actualNodeCount > 0 Then
+        wsDest.Range("E:" & Chr(64 + 4 + actualNodeCount + 1)).NumberFormat = "0"
+        wsDest.Range(Chr(64 + 4 + actualNodeCount + 2) & ":" & Chr(64 + 4 + actualNodeCount + 2)).NumberFormat = "hh:mm"
+    End If
+End Sub
+
+' 检查设备是否属于指定分类 - 增强匹配逻辑
+Function IsDeviceInCategory(deviceName As String, catDevices() As String) As Boolean
+    Dim i As Long
+    For i = LBound(catDevices) To UBound(catDevices)
+        ' 确保完全匹配，包括特殊字符和空格
+        If StrComp(catDevices(i), deviceName, vbTextCompare) = 0 Then
+            IsDeviceInCategory = True
+            Exit Function
+        End If
+    Next i
+    
+    ' 调试信息：显示不匹配的设备
+    If debugMode Then
+        Debug.Print "设备 '" & deviceName & "' 不在分类列表中"
+    End If
+    
+    IsDeviceInCategory = False
+End Function
+
+' 辅助函数：获取设备所属分类
+Function GetDeviceCategory(deviceName As String) As String
+    Dim categories(0 To 3, 0 To 1)
+    categories(0, 0) = "曲拐立车"
+    categories(0, 1) = "A-1#4.5曲拐,A-2#4.5曲拐,A-5米曲拐,A-5.5米曲拐,A-6.3米曲拐"
+    categories(1, 0) = "立车"
+    categories(1, 1) = "B-5.5米立车,B-5米立车"
+    categories(2, 0) = "镗床（单件）"
+    categories(2, 1) = "C-1#200镗(单件),C-2#200镗(单件),C-龙门铣,C-150镗(单件)"
+    categories(3, 0) = "镗床（整轴）"
+    categories(3, 1) = "D-1#200镗(整轴),D-150镗(整轴),E-曲轴车"
+    
+    Dim i As Long
+    Dim devicesArr() As String
+    
+    For i = 0 To 3
+        devicesArr = Split(categories(i, 1), ",")
+        If IsDeviceInCategory(deviceName, devicesArr) Then
+            GetDeviceCategory = categories(i, 0)
+            Exit Function
+        End If
+    Next i
+    
+    GetDeviceCategory = "未分类"
+End Function
+
+' 辅助函数：清理文本内容
+Function CleanText(text As String) As String
+    If text = "" Then
+        CleanText = ""
+        Exit Function
+    End If
+    
+    CleanText = Application.WorksheetFunction.Clean(Trim(text))
+    CleanText = Replace(CleanText, Chr(10), "")
+    CleanText = Replace(CleanText, Chr(13), "")
+    CleanText = Replace(CleanText, Chr(9), "") ' 移除制表符
+End Function
+
+
+
